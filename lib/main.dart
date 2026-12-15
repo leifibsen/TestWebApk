@@ -1,20 +1,30 @@
-import 'dart:convert';
 import 'dart:math' as math;
-
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
+import 'package:supabase_flutter/supabase_flutter.dart';
 
-const String kAppVersion = 'v0.3.1 261215b';
+const String kAppVersion = '0.3.0';
+const String kBuildTag = String.fromEnvironment(
+  'BUILD_TAG',
+  defaultValue: '261215a',
+);
 const String kSupabaseUrl = String.fromEnvironment(
   'SUPABASE_URL',
-  defaultValue: '',
+  defaultValue: 'DIN_SUPABASE_URL',
 );
 const String kSupabaseAnonKey = String.fromEnvironment(
   'SUPABASE_ANON_KEY',
-  defaultValue: '',
+  defaultValue: 'DIN_SUPABASE_ANON_KEY',
 );
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  await Supabase.initialize(
+    url: kSupabaseUrl,
+    anonKey: kSupabaseAnonKey,
+  );
+
   runApp(const TestWebApkApp());
 }
 
@@ -27,257 +37,330 @@ class TestWebApkApp extends StatelessWidget {
       title: 'TestWebApk Lommeregner',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        colorSchemeSeed: const Color(0xFF006A60),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF6B5368),
+          brightness: Brightness.light,
+        ),
         useMaterial3: true,
       ),
-      home: const CalculatorPage(),
+      builder: (context, child) {
+        if (!kIsWeb) return child!;
+        return ColoredBox(
+          color: const Color(0xFFE5E6EB),
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  maxWidth: 420,
+                  maxHeight: 880,
+                ),
+                child: AspectRatio(
+                  aspectRatio: 9 / 19,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF6F6F9),
+                      borderRadius: BorderRadius.circular(32),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x26000000),
+                          blurRadius: 24,
+                          offset: Offset(0, 10),
+                        ),
+                      ],
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: child,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+      home: const LommeregnerSide(),
     );
   }
 }
 
-class CalculationRecord {
-  final int? id;
-  final String expression;
-  final String result;
-  final DateTime createdAt;
+class BeregningPost {
+  final String id;
+  final String udtryk;
+  final double resultat;
+  final DateTime oprettetAt;
 
-  CalculationRecord({
-    this.id,
-    required this.expression,
-    required this.result,
-    required this.createdAt,
+  BeregningPost({
+    required this.id,
+    required this.udtryk,
+    required this.resultat,
+    required this.oprettetAt,
   });
 
-  factory CalculationRecord.fromJson(Map<String, dynamic> json) {
-    return CalculationRecord(
-      id: json['id'] as int?,
-      expression: (json['udtryk'] ?? json['expression'] ?? '').toString(),
-      result: (json['resultat'] ?? json['result'] ?? '').toString(),
-      createdAt: DateTime.tryParse(
-            (json['created_at'] ?? json['oprettet'] ?? '').toString(),
-          )?.toLocal() ??
-          DateTime.now(),
+  factory BeregningPost.fromMap(Map<String, dynamic> map) {
+    return BeregningPost(
+      id: map['id'].toString(),
+      udtryk: map['udtryk'] as String? ?? '',
+      resultat: (map['resultat'] as num?)?.toDouble() ?? 0,
+      oprettetAt:
+          DateTime.tryParse(map['oprettet_at']?.toString() ?? '')?.toLocal() ??
+              DateTime.now(),
     );
   }
 }
 
-class CalculatorPage extends StatefulWidget {
-  const CalculatorPage({super.key});
+class LommeregnerSide extends StatefulWidget {
+  const LommeregnerSide({super.key});
 
   @override
-  State<CalculatorPage> createState() => _CalculatorPageState();
+  State<LommeregnerSide> createState() => _LommeregnerSideState();
 }
 
-class _CalculatorPageState extends State<CalculatorPage> {
-  String _expression = '';
-  String _display = '0';
-  bool _scientificExpanded = true;
-  bool _isDegree = true;
-  bool _isInverse = false;
-  bool _isSaving = false;
-  bool _isLoadingHistory = false;
-  List<CalculationRecord> _history = [];
+class _LommeregnerSideState extends State<LommeregnerSide> {
+  final SupabaseClient _db = Supabase.instance.client;
 
-  bool get _hasSupabase =>
-      kSupabaseUrl.isNotEmpty && kSupabaseAnonKey.isNotEmpty;
+  String _udtryk = '';
+  String _forhaandsResultat = '';
+  bool _sidsteVarLigMed = false;
+
+  bool _visVidenskabelig = true;
+  bool _erDeg = true;
+  bool _erInv = false;
+
+  bool _gemmer = false;
+  bool _henterHistorik = false;
+  List<BeregningPost> _historik = [];
 
   @override
   void initState() {
     super.initState();
-    if (_hasSupabase) {
-      _loadHistory();
-    }
+    _hentSenesteTi();
   }
 
-  Map<String, String> get _supabaseHeaders => {
-        'apikey': kSupabaseAnonKey,
-        'Authorization': 'Bearer $kSupabaseAnonKey',
-        'Content-Type': 'application/json',
-        'Prefer': 'return=representation',
-      };
-
-  Future<void> _loadHistory({VoidCallback? onUpdated}) async {
-    if (!_hasSupabase) return;
-    setState(() => _isLoadingHistory = true);
-    onUpdated?.call();
-    try {
-      final uri = Uri.parse(
-        '$kSupabaseUrl/rest/v1/testwebapk_beregninger?select=*&order=created_at.desc&limit=10',
-      );
-      final res = await http.get(uri, headers: _supabaseHeaders);
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        final List<dynamic> data = jsonDecode(res.body) as List<dynamic>;
-        setState(() {
-          _history = data
-              .map((e) => CalculationRecord.fromJson(e as Map<String, dynamic>))
-              .toList();
-        });
-      }
-    } catch (_) {
-      // Ignorer netværksfejl stille eller vis snackbar ved manuel opdatering
-    } finally {
-      if (mounted) {
-        setState(() => _isLoadingHistory = false);
-        onUpdated?.call();
-      }
+  String _formaterTal(double tal) {
+    if (tal.isNaN || tal.isInfinite) return 'Fejl';
+    if (tal.abs() < 1e-12) tal = 0;
+    if (tal == tal.roundToDouble() && tal.abs() < 1e15) {
+      return tal.toInt().toString();
     }
+    String tekst = tal.toStringAsPrecision(10);
+    if (!tekst.contains('e') && !tekst.contains('E')) {
+      tekst = tekst.replaceFirst(RegExp(r'\.?0+$'), '');
+    }
+    return tekst.replaceAll('.', ',');
   }
 
-  Future<void> _saveToSupabase({VoidCallback? onUpdated}) async {
-    if (!_hasSupabase) {
-      _showMessage('Supabase er ikke konfigureret i dette byg.');
-      return;
-    }
-    if (_isSaving) return;
-
-    final exprToSave = _expression.isEmpty ? _display : _expression;
-    final resToSave = _display;
-
-    setState(() => _isSaving = true);
-    onUpdated?.call();
-    try {
-      final uri = Uri.parse('$kSupabaseUrl/rest/v1/testwebapk_beregninger');
-      final res = await http.post(
-        uri,
-        headers: _supabaseHeaders,
-        body: jsonEncode({
-          'udtryk': exprToSave,
-          'resultat': resToSave,
-        }),
-      );
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        await _loadHistory(onUpdated: onUpdated);
-        _showMessage('Gemt i Supabase');
-      } else {
-        _showMessage('Fejl ved gem (${res.statusCode})');
-      }
-    } catch (e) {
-      _showMessage('Netværksfejl: $e');
-    } finally {
-      if (mounted) {
-        setState(() => _isSaving = false);
-        onUpdated?.call();
-      }
-    }
-  }
-
-  void _showMessage(String msg) {
+  void _visBesked(String tekst, {bool erFejl = false}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+      SnackBar(
+        content: Text(tekst),
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: erFejl ? Theme.of(context).colorScheme.error : null,
+      ),
     );
   }
 
-  void _onKey(String key) {
+  void _opdaterForhaandsResultat() {
+    if (_udtryk.isEmpty) {
+      _forhaandsResultat = '';
+      return;
+    }
+    final res = _evaluerUdtryk(_udtryk);
+    if (res == null || res.isNaN || res.isInfinite) {
+      _forhaandsResultat = '';
+    } else {
+      final formateret = _formaterTal(res);
+      _forhaandsResultat = (formateret == _udtryk) ? '' : formateret;
+    }
+  }
+
+  void _tilfoejToken(String token, {bool erOperator = false}) {
     setState(() {
-      switch (key) {
-        case 'AC':
-          _expression = '';
-          _display = '0';
-          break;
-        case 'DEL':
-          if (_expression.isNotEmpty) {
-            _expression = _expression.substring(0, _expression.length - 1);
-            _display = _expression.isEmpty ? '0' : _expression;
-          }
-          break;
-        case 'Deg':
-        case 'Rad':
-          _isDegree = !_isDegree;
-          break;
-        case 'Inv':
-          _isInverse = !_isInverse;
-          break;
-        case '=':
-          _evaluate();
-          break;
-        case 'sin':
-        case 'cos':
-        case 'tan':
-        case 'ln':
-        case 'log':
-          final fn = _isInverse ? 'a$key(' : '$key(';
-          _expression += fn;
-          _display = _expression;
-          break;
-        case '√':
-          _expression += '√(';
-          _display = _expression;
-          break;
-        case ',':
-          _expression += ',';
-          _display = _expression;
-          break;
-        default:
-          if (_display == '0' && RegExp(r'^[0-9]$').hasMatch(key)) {
-            _expression = key;
-          } else {
-            _expression += key;
-          }
-          _display = _expression;
+      if (_sidsteVarLigMed) {
+        if (erOperator && _udtryk.isNotEmpty) {
+          _sidsteVarLigMed = false;
+        } else {
+          _udtryk = '';
+          _sidsteVarLigMed = false;
+        }
+      }
+
+      if (token == ',') {
+        final match = RegExp(r'[0-9,]+$').firstMatch(_udtryk);
+        if (match != null && match.group(0)!.contains(',')) {
+          return;
+        }
+        if (match == null) {
+          _udtryk += '0,';
+          _opdaterForhaandsResultat();
+          return;
+        }
+      }
+
+      _udtryk += token;
+      _opdaterForhaandsResultat();
+    });
+  }
+
+  void _trykParentes() {
+    setState(() {
+      if (_sidsteVarLigMed) {
+        _udtryk = '';
+        _sidsteVarLigMed = false;
+      }
+      final aabne = '('.allMatches(_udtryk).length;
+      final lukkede = ')'.allMatches(_udtryk).length;
+      if (_udtryk.isEmpty) {
+        _udtryk += '(';
+      } else {
+        final sidste = _udtryk[_udtryk.length - 1];
+        final kanLukke = aabne > lukkede &&
+            (RegExp(r'[0-9)πe!%]').hasMatch(sidste));
+        if (kanLukke) {
+          _udtryk += ')';
+        } else if (RegExp(r'[0-9)πe!%]').hasMatch(sidste)) {
+          _udtryk += '×(';
+        } else {
+          _udtryk += '(';
+        }
+      }
+      _opdaterForhaandsResultat();
+    });
+  }
+
+  void _rydAlt() {
+    setState(() {
+      _udtryk = '';
+      _forhaandsResultat = '';
+      _sidsteVarLigMed = false;
+    });
+  }
+
+  void _sletSidsteTegn() {
+    setState(() {
+      _sidsteVarLigMed = false;
+      if (_udtryk.isEmpty) return;
+      const funktioner = [
+        'sin⁻¹(',
+        'cos⁻¹(',
+        'tan⁻¹(',
+        'sin(',
+        'cos(',
+        'tan(',
+        'ln(',
+        'log(',
+        '√(',
+        '10^(',
+        'e^(',
+      ];
+      for (final fn in funktioner) {
+        if (_udtryk.endsWith(fn)) {
+          _udtryk = _udtryk.substring(0, _udtryk.length - fn.length);
+          _opdaterForhaandsResultat();
+          return;
+        }
+      }
+      _udtryk = _udtryk.substring(0, _udtryk.length - 1);
+      _opdaterForhaandsResultat();
+    });
+  }
+
+  void _beregnLigMed() {
+    if (_udtryk.isEmpty) return;
+    final res = _evaluerUdtryk(_udtryk);
+    setState(() {
+      if (res == null || res.isNaN || res.isInfinite) {
+        _forhaandsResultat = 'Formatfejl';
+      } else {
+        _udtryk = _formaterTal(res);
+        _forhaandsResultat = '';
+        _sidsteVarLigMed = true;
       }
     });
   }
 
-  void _evaluate() {
-    if (_expression.isEmpty) return;
+  Future<void> _gemResultatIDb() async {
+    if (_gemmer) return;
+    final udtrykDerGemmes = _udtryk.isEmpty ? '0' : _udtryk;
+    final res = _evaluerUdtryk(udtrykDerGemmes);
+    if (res == null || res.isNaN || res.isInfinite) {
+      _visBesked('Der er ikke et gyldigt udtryk at gemme.', erFejl: true);
+      return;
+    }
+
+    setState(() => _gemmer = true);
     try {
-      final normalized = _expression
-          .replaceAll(',', '.')
-          .replaceAll('×', '*')
-          .replaceAll('÷', '/')
-          .replaceAll('π', math.pi.toString())
-          .replaceAll('e', math.e.toString());
-      final val = _SimpleParser(normalized, isDegree: _isDegree).parse();
-      if (val.isNaN || val.isInfinite) {
-        _display = 'Fejl';
-      } else {
-        final formatted = _formatNumber(val);
-        _display = formatted;
+      await _db.from('testwebapk_beregninger').insert({
+        'udtryk': udtrykDerGemmes,
+        'resultat': res,
+      });
+      await _hentSenesteTi();
+      _visBesked('Gemt i Supabase (${_formaterTal(res)}).');
+    } catch (e) {
+      _visBesked('Kunne ikke gemme: $e', erFejl: true);
+    } finally {
+      if (mounted) setState(() => _gemmer = false);
+    }
+  }
+
+  Future<void> _hentSenesteTi() async {
+    if (_henterHistorik) return;
+    setState(() => _henterHistorik = true);
+    try {
+      final data = await _db
+          .from('testwebapk_beregninger')
+          .select('id, udtryk, resultat, oprettet_at')
+          .order('oprettet_at', ascending: false)
+          .limit(10);
+
+      final liste = (data as List<dynamic>)
+          .map((row) => BeregningPost.fromMap(row as Map<String, dynamic>))
+          .toList();
+
+      if (mounted) {
+        setState(() => _historik = liste);
       }
-    } catch (_) {
-      _display = 'Fejl';
+    } catch (e) {
+      _visBesked('Kunne ikke hente historik: $e', erFejl: true);
+    } finally {
+      if (mounted) setState(() => _henterHistorik = false);
     }
   }
 
-  String _formatNumber(double val) {
-    if (val == val.roundToDouble() && val.abs() < 1e12) {
-      return val.toInt().toString();
-    }
-    var s = val.toStringAsFixed(8);
-    s = s.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
-    return s.replaceAll('.', ',');
-  }
-
-  String _formatTimestamp(DateTime dt) {
-    final d = dt.day.toString().padLeft(2, '0');
-    final m = dt.month.toString().padLeft(2, '0');
-    final h = dt.hour.toString().padLeft(2, '0');
-    final min = dt.minute.toString().padLeft(2, '0');
-    return '$d/$m $h:$min';
-  }
-
-  void _openHistorySheet() {
+  void _visHistorikSheet() {
+    _hentSenesteTi();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      showDragHandle: true,
+      backgroundColor: const Color(0xFFF6F6F9),
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) {
+      builder: (sheetContext) {
         return StatefulBuilder(
-          builder: (ctx, setSheetState) {
-            return SafeArea(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.of(ctx).size.height * 0.72,
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          builder: (context, setSheetState) {
+            return DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: 0.62,
+              minChildSize: 0.4,
+              maxChildSize: 0.9,
+              builder: (context, scrollController) {
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
                   child: Column(
-                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          margin: const EdgeInsets.only(bottom: 12),
+                          decoration: BoxDecoration(
+                            color: Colors.grey.shade400,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
                       Row(
                         children: [
                           const Expanded(
@@ -286,20 +369,21 @@ class _CalculatorPageState extends State<CalculatorPage> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 17,
+                                fontSize: 18,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
                           ),
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 6),
                           FilledButton.tonalIcon(
-                            onPressed: _isSaving
+                            onPressed: _gemmer
                                 ? null
-                                : () => _saveToSupabase(
-                                      onUpdated: () => setSheetState(() {}),
-                                    ),
-                            icon: const Icon(Icons.cloud_upload_outlined, size: 18),
-                            label: const Text('Gem nu'),
+                                : () async {
+                                    await _gemResultatIDb();
+                                    if (context.mounted) {
+                                      setSheetState(() {});
+                                    }
+                                  },
                             style: FilledButton.styleFrom(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 10,
@@ -307,14 +391,14 @@ class _CalculatorPageState extends State<CalculatorPage> {
                               ),
                               visualDensity: VisualDensity.compact,
                             ),
+                            icon: const Icon(
+                              Icons.cloud_upload_outlined,
+                              size: 18,
+                            ),
+                            label: const Text('Gem nu'),
                           ),
                           const SizedBox(width: 2),
                           IconButton(
-                            onPressed: _isLoadingHistory
-                                ? null
-                                : () => _loadHistory(
-                                      onUpdated: () => setSheetState(() {}),
-                                    ),
                             tooltip: 'Opdater',
                             visualDensity: VisualDensity.compact,
                             padding: EdgeInsets.zero,
@@ -322,67 +406,67 @@ class _CalculatorPageState extends State<CalculatorPage> {
                               minWidth: 36,
                               minHeight: 36,
                             ),
-                            icon: _isLoadingHistory
-                                ? const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.refresh),
+                            onPressed: () async {
+                              await _hentSenesteTi();
+                              if (context.mounted) {
+                                setSheetState(() {});
+                              }
+                            },
+                            icon: const Icon(Icons.refresh),
                           ),
                         ],
                       ),
-                      const Divider(height: 16),
-                      if (_history.isEmpty)
-                        const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 24),
-                          child: Text('Ingen gemte beregninger endnu.'),
-                        )
-                      else
-                        Flexible(
-                          child: ListView.separated(
-                            shrinkWrap: true,
-                            itemCount: _history.length,
-                            separatorBuilder: (_, __) =>
-                                const Divider(height: 1),
-                            itemBuilder: (_, idx) {
-                              final item = _history[idx];
-                              return ListTile(
-                                contentPadding: EdgeInsets.zero,
-                                title: Text(
-                                  item.expression,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    color: Theme.of(ctx)
-                                        .colorScheme
-                                        .onSurfaceVariant,
-                                  ),
-                                ),
-                                subtitle: Text(
-                                  '= ${item.result}  (${_formatTimestamp(item.createdAt)})',
-                                  style: const TextStyle(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                trailing: const Icon(Icons.north_west, size: 18),
-                                onTap: () {
-                                  setState(() {
-                                    _expression = item.result;
-                                    _display = item.result;
-                                  });
-                                  Navigator.of(ctx).pop();
+                      const SizedBox(height: 8),
+                      Expanded(
+                        child: _historik.isEmpty
+                            ? const Center(
+                                child: Text('Ingen gemte beregninger endnu.'),
+                              )
+                            : ListView.separated(
+                                controller: scrollController,
+                                itemCount: _historik.length,
+                                separatorBuilder: (_, __) =>
+                                    const Divider(height: 1),
+                                itemBuilder: (context, index) {
+                                  final post = _historik[index];
+                                  final tidTekst =
+                                      '${post.oprettetAt.day.toString().padLeft(2, '0')}/${post.oprettetAt.month.toString().padLeft(2, '0')} '
+                                      '${post.oprettetAt.hour.toString().padLeft(2, '0')}:${post.oprettetAt.minute.toString().padLeft(2, '0')}';
+                                  return ListTile(
+                                    contentPadding: EdgeInsets.zero,
+                                    title: Text(
+                                      post.udtryk,
+                                      style: const TextStyle(
+                                        fontSize: 15,
+                                        color: Color(0xFF49454F),
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      '= ${_formaterTal(post.resultat)}  ($tidTekst)',
+                                      style: const TextStyle(
+                                        fontSize: 17,
+                                        fontWeight: FontWeight.w600,
+                                        color: Color(0xFF1D1B20),
+                                      ),
+                                    ),
+                                    trailing:
+                                        const Icon(Icons.north_west, size: 18),
+                                    onTap: () {
+                                      setState(() {
+                                        _udtryk = _formaterTal(post.resultat);
+                                        _forhaandsResultat = '';
+                                        _sidsteVarLigMed = false;
+                                      });
+                                      Navigator.of(sheetContext).pop();
+                                    },
+                                  );
                                 },
-                              );
-                            },
-                          ),
-                        ),
+                              ),
+                      ),
                     ],
                   ),
-                ),
-              ),
+                );
+              },
             );
           },
         );
@@ -390,334 +474,741 @@ class _CalculatorPageState extends State<CalculatorPage> {
     );
   }
 
+  void _visOmDialog() {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Om TestWebApk Lommeregner'),
+          content: const Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Version: v$kAppVersion ($kBuildTag)',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              SizedBox(height: 8),
+              Text(
+                  'Videnskabelig lommeregner med historik synkroniseret via Supabase.'),
+              SizedBox(height: 8),
+              Text('Tabel: public.testwebapk_beregninger'),
+              Text('Format: Ens portrætformat på Web og Android APK'),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Luk'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  double? _evaluerUdtryk(String raaInput) {
+    try {
+      String expr = raaInput
+          .replaceAll(',', '.')
+          .replaceAll(' ', '')
+          .replaceAll('sin⁻¹', 'asin')
+          .replaceAll('cos⁻¹', 'acos')
+          .replaceAll('tan⁻¹', 'atan');
+
+      if (expr.isEmpty) return null;
+
+      final aabne = '('.allMatches(expr).length;
+      final lukkede = ')'.allMatches(expr).length;
+      if (aabne > lukkede) {
+        expr += ')' * (aabne - lukkede);
+      }
+
+      final parser = _MatematikParser(expr, erDeg: _erDeg);
+      return parser.parse();
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    const baggrund = Color(0xFFF6F6F9);
+    const knapStandard = Color(0xFFE5E6EB);
+    const knapTekst = Color(0xFF2B2D33);
+    const acBagrund = Color(0xFFD5E2FA);
+    const acTekst = Color(0xFF1D4ED8);
+    const ligMedBaggrund = Color(0xFF6B5368);
+    const aktivToggleBaggrund = Color(0xFFD8D6E4);
+
     return Scaffold(
-      backgroundColor: cs.surfaceContainerLowest,
+      backgroundColor: baggrund,
       body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: Container(
-              margin: const EdgeInsets.all(12),
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerLow,
-                borderRadius: BorderRadius.circular(28),
-              ),
-              child: Column(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 14),
+          child: Column(
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Row(
-                    children: [
-                      IconButton(
-                        onPressed: () {
-                          _openHistorySheet();
-                          _loadHistory();
-                        },
-                        icon: const Icon(Icons.history),
-                        tooltip: 'Historik',
-                      ),
-                      Expanded(
-                        child: Text(
-                          kAppVersion,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: cs.onSurfaceVariant,
-                          ),
+                  IconButton(
+                    onPressed: _visHistorikSheet,
+                    tooltip: 'Historik',
+                    icon: const Icon(
+                      Icons.history,
+                      color: Color(0xFF49454F),
+                      size: 24,
+                    ),
+                  ),
+                  Text(
+                    'v$kAppVersion $kBuildTag',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Color(0xFF79747E),
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  PopupMenuButton<String>(
+                    tooltip: 'Menu',
+                    icon: const Icon(
+                      Icons.more_vert,
+                      color: Color(0xFF49454F),
+                      size: 24,
+                    ),
+                    onSelected: (valg) {
+                      if (valg == 'gem') {
+                        _gemResultatIDb();
+                      } else if (valg == 'historik') {
+                        _visHistorikSheet();
+                      } else if (valg == 'om') {
+                        _visOmDialog();
+                      }
+                    },
+                    itemBuilder: (context) => const [
+                      PopupMenuItem(
+                        value: 'gem',
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.cloud_upload_outlined),
+                          title: Text('Gem resultat i DB'),
                         ),
                       ),
-                      PopupMenuButton<String>(
-                        onSelected: (val) {
-                          if (val == 'history') {
-                            _openHistorySheet();
-                            _loadHistory();
-                          } else if (val == 'save') {
-                            _saveToSupabase();
-                          }
-                        },
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(
-                            value: 'history',
-                            child: Text('Vis historik'),
-                          ),
-                          PopupMenuItem(
-                            value: 'save',
-                            child: Text('Gem i Supabase'),
-                          ),
-                        ],
+                      PopupMenuItem(
+                        value: 'historik',
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.history),
+                          title: Text('Historik (seneste 10)'),
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'om',
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.info_outline),
+                          title: Text('Om'),
+                        ),
                       ),
                     ],
                   ),
-                  const Spacer(),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      reverse: true,
-                      child: Text(
-                        _display,
-                        style: const TextStyle(
-                          fontSize: 48,
-                          fontWeight: FontWeight.w400,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      IconButton(
-                        onPressed: () => setState(
-                          () => _scientificExpanded = !_scientificExpanded,
-                        ),
-                        icon: Icon(
-                          _scientificExpanded
-                              ? Icons.unfold_less
-                              : Icons.unfold_more,
-                        ),
-                        tooltip: 'Videnskabelige funktioner',
-                      ),
-                      const Spacer(),
-                      TextButton.icon(
-                        onPressed: _isSaving ? null : () => _saveToSupabase(),
-                        icon: const Icon(Icons.cloud_upload_outlined, size: 18),
-                        label: const Text('Gem i DB'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  if (_scientificExpanded) ...[
-                    _buildRow(['√', 'π', '^', '!'], isSci: true),
-                    const SizedBox(height: 8),
-                    _buildRow(
-                      [_isDegree ? 'Deg' : 'Rad', 'sin', 'cos', 'tan'],
-                      isSci: true,
-                    ),
-                    const SizedBox(height: 8),
-                    _buildRow(['Inv', 'e', 'ln', 'log'], isSci: true),
-                    const SizedBox(height: 8),
-                  ],
-                  _buildRow(['AC', '( )', '%', '÷']),
-                  const SizedBox(height: 8),
-                  _buildRow(['7', '8', '9', '×']),
-                  const SizedBox(height: 8),
-                  _buildRow(['4', '5', '6', '-']),
-                  const SizedBox(height: 8),
-                  _buildRow(['1', '2', '3', '+']),
-                  const SizedBox(height: 8),
-                  _buildRow(['0', ',', 'DEL', '=']),
                 ],
               ),
-            ),
+              Expanded(
+                flex: _visVidenskabelig ? 3 : 4,
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        reverse: true,
+                        child: Text(
+                          _udtryk.isEmpty ? ' ' : _udtryk,
+                          style: const TextStyle(
+                            fontSize: 44,
+                            fontWeight: FontWeight.w400,
+                            color: Color(0xFF1D1B20),
+                            letterSpacing: -0.5,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      SizedBox(
+                        height: 32,
+                        child: Text(
+                          _forhaandsResultat,
+                          style: TextStyle(
+                            fontSize: 22,
+                            color: _forhaandsResultat == 'Formatfejl'
+                                ? Theme.of(context).colorScheme.error
+                                : const Color(0xFF625B71),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  IconButton(
+                    onPressed: () {
+                      setState(() => _visVidenskabelig = !_visVidenskabelig);
+                    },
+                    tooltip: _visVidenskabelig
+                        ? 'Skjul videnskabelige funktioner'
+                        : 'Vis videnskabelige funktioner',
+                    icon: Icon(
+                      _visVidenskabelig
+                          ? Icons.unfold_less
+                          : Icons.unfold_more,
+                      color: const Color(0xFF49454F),
+                      size: 22,
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: _gemmer ? null : _gemResultatIDb,
+                    style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFF49454F),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 4),
+                    ),
+                    icon: _gemmer
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.cloud_upload_outlined, size: 17),
+                    label: Text(
+                      _gemmer ? 'Gemmer...' : 'Gem i DB',
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Expanded(
+                flex: _visVidenskabelig ? 7 : 6,
+                child: Column(
+                  children: [
+                    if (_visVidenskabelig) ...[
+                      _BygKnapRaekke([
+                        _KnapSpec(
+                          label: _erInv ? 'x²' : '√',
+                          bg: knapStandard,
+                          fg: knapTekst,
+                          onTap: () => _tilfoejToken(_erInv ? '^2' : '√('),
+                        ),
+                        _KnapSpec(
+                          label: 'π',
+                          bg: knapStandard,
+                          fg: knapTekst,
+                          onTap: () => _tilfoejToken('π'),
+                        ),
+                        _KnapSpec(
+                          label: '^',
+                          bg: knapStandard,
+                          fg: knapTekst,
+                          onTap: () => _tilfoejToken('^', erOperator: true),
+                        ),
+                        _KnapSpec(
+                          label: '!',
+                          bg: knapStandard,
+                          fg: knapTekst,
+                          onTap: () => _tilfoejToken('!'),
+                        ),
+                      ]),
+                      _BygKnapRaekke([
+                        _KnapSpec(
+                          label: _erDeg ? 'Deg' : 'Rad',
+                          bg: _erDeg ? knapStandard : aktivToggleBaggrund,
+                          fg: knapTekst,
+                          fontSize: 18,
+                          onTap: () {
+                            setState(() {
+                              _erDeg = !_erDeg;
+                              _opdaterForhaandsResultat();
+                            });
+                          },
+                        ),
+                        _KnapSpec(
+                          label: _erInv ? 'sin⁻¹' : 'sin',
+                          bg: knapStandard,
+                          fg: knapTekst,
+                          fontSize: _erInv ? 16 : 19,
+                          onTap: () =>
+                              _tilfoejToken(_erInv ? 'sin⁻¹(' : 'sin('),
+                        ),
+                        _KnapSpec(
+                          label: _erInv ? 'cos⁻¹' : 'cos',
+                          bg: knapStandard,
+                          fg: knapTekst,
+                          fontSize: _erInv ? 16 : 19,
+                          onTap: () =>
+                              _tilfoejToken(_erInv ? 'cos⁻¹(' : 'cos('),
+                        ),
+                        _KnapSpec(
+                          label: _erInv ? 'tan⁻¹' : 'tan',
+                          bg: knapStandard,
+                          fg: knapTekst,
+                          fontSize: _erInv ? 16 : 19,
+                          onTap: () =>
+                              _tilfoejToken(_erInv ? 'tan⁻¹(' : 'tan('),
+                        ),
+                      ]),
+                      _BygKnapRaekke([
+                        _KnapSpec(
+                          label: 'Inv',
+                          bg: _erInv ? aktivToggleBaggrund : knapStandard,
+                          fg: knapTekst,
+                          fontSize: 18,
+                          onTap: () => setState(() => _erInv = !_erInv),
+                        ),
+                        _KnapSpec(
+                          label: 'e',
+                          bg: knapStandard,
+                          fg: knapTekst,
+                          onTap: () => _tilfoejToken('e'),
+                        ),
+                        _KnapSpec(
+                          label: _erInv ? 'eˣ' : 'ln',
+                          bg: knapStandard,
+                          fg: knapTekst,
+                          fontSize: 18,
+                          onTap: () => _tilfoejToken(_erInv ? 'e^(' : 'ln('),
+                        ),
+                        _KnapSpec(
+                          label: _erInv ? '10ˣ' : 'log',
+                          bg: knapStandard,
+                          fg: knapTekst,
+                          fontSize: 18,
+                          onTap: () => _tilfoejToken(_erInv ? '10^(' : 'log('),
+                        ),
+                      ]),
+                    ],
+                    _BygKnapRaekke([
+                      _KnapSpec(
+                        label: 'AC',
+                        bg: acBagrund,
+                        fg: acTekst,
+                        fontSize: 21,
+                        onTap: _rydAlt,
+                      ),
+                      _KnapSpec(
+                        label: '( )',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 21,
+                        onTap: _trykParentes,
+                      ),
+                      _KnapSpec(
+                        label: '%',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 22,
+                        onTap: () => _tilfoejToken('%'),
+                      ),
+                      _KnapSpec(
+                        label: '÷',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 25,
+                        onTap: () => _tilfoejToken('÷', erOperator: true),
+                      ),
+                    ]),
+                    _BygKnapRaekke([
+                      _KnapSpec(
+                        label: '7',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('7'),
+                      ),
+                      _KnapSpec(
+                        label: '8',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('8'),
+                      ),
+                      _KnapSpec(
+                        label: '9',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('9'),
+                      ),
+                      _KnapSpec(
+                        label: '×',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('×', erOperator: true),
+                      ),
+                    ]),
+                    _BygKnapRaekke([
+                      _KnapSpec(
+                        label: '4',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('4'),
+                      ),
+                      _KnapSpec(
+                        label: '5',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('5'),
+                      ),
+                      _KnapSpec(
+                        label: '6',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('6'),
+                      ),
+                      _KnapSpec(
+                        label: '−',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 25,
+                        onTap: () => _tilfoejToken('-', erOperator: true),
+                      ),
+                    ]),
+                    _BygKnapRaekke([
+                      _KnapSpec(
+                        label: '1',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('1'),
+                      ),
+                      _KnapSpec(
+                        label: '2',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('2'),
+                      ),
+                      _KnapSpec(
+                        label: '3',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('3'),
+                      ),
+                      _KnapSpec(
+                        label: '+',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 25,
+                        onTap: () => _tilfoejToken('+', erOperator: true),
+                      ),
+                    ]),
+                    _BygKnapRaekke([
+                      _KnapSpec(
+                        label: '0',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken('0'),
+                      ),
+                      _KnapSpec(
+                        label: ',',
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        fontSize: 24,
+                        onTap: () => _tilfoejToken(','),
+                      ),
+                      _KnapSpec(
+                        icon: Icons.backspace_outlined,
+                        bg: knapStandard,
+                        fg: knapTekst,
+                        onTap: _sletSidsteTegn,
+                      ),
+                      _KnapSpec(
+                        label: '=',
+                        bg: ligMedBaggrund,
+                        fg: Colors.white,
+                        fontSize: 26,
+                        onTap: _beregnLigMed,
+                      ),
+                    ]),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
       ),
     );
   }
+}
 
-  Widget _buildRow(List<String> keys, {bool isSci = false}) {
-    final cs = Theme.of(context).colorScheme;
-    return Row(
-      children: keys.map((k) {
-        final isEquals = k == '=';
-        final isAc = k == 'AC';
-        Color bg = cs.surfaceContainerHighest;
-        Color fg = cs.onSurface;
-        if (isEquals) {
-          bg = cs.primary;
-          fg = cs.onPrimary;
-        } else if (isAc) {
-          bg = cs.secondaryContainer;
-          fg = cs.onSecondaryContainer;
-        } else if (isSci) {
-          bg = cs.surfaceContainer;
-        }
+class _KnapSpec {
+  final String? label;
+  final IconData? icon;
+  final Color bg;
+  final Color fg;
+  final double fontSize;
+  final VoidCallback onTap;
 
-        return Expanded(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: SizedBox(
-              height: isSci ? 44 : 52,
-              child: FilledButton(
-                style: FilledButton.styleFrom(
-                  backgroundColor: bg,
-                  foregroundColor: fg,
-                  padding: EdgeInsets.zero,
+  const _KnapSpec({
+    this.label,
+    this.icon,
+    required this.bg,
+    required this.fg,
+    this.fontSize = 20,
+    required this.onTap,
+  });
+}
+
+class _BygKnapRaekke extends StatelessWidget {
+  final List<_KnapSpec> knapper;
+
+  const _BygKnapRaekke(this.knapper);
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3.5),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: knapper.map((knap) {
+            return Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Material(
+                  color: knap.bg,
                   shape: const StadiumBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: knap.onTap,
+                    child: Center(
+                      child: knap.icon != null
+                          ? Icon(knap.icon, color: knap.fg, size: 22)
+                          : Text(
+                              knap.label ?? '',
+                              style: TextStyle(
+                                color: knap.fg,
+                                fontSize: knap.fontSize,
+                                fontWeight: FontWeight.w400,
+                              ),
+                            ),
+                    ),
+                  ),
                 ),
-                onPressed: () {
-                  if (k == '( )') {
-                    final openCount = '('.allMatches(_expression).length;
-                    final closeCount = ')'.allMatches(_expression).length;
-                    _onKey(openCount > closeCount ? ')' : '(');
-                  } else {
-                    _onKey(k);
-                  }
-                },
-                child: k == 'DEL'
-                    ? const Icon(Icons.backspace_outlined, size: 20)
-                    : Text(
-                        k,
-                        style: TextStyle(
-                          fontSize: isSci ? 15 : 20,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
               ),
-            ),
-          ),
-        );
-      }).toList(),
+            );
+          }).toList(),
+        ),
+      ),
     );
   }
 }
 
-class _SimpleParser {
+class _MatematikParser {
   final String input;
-  final bool isDegree;
+  final bool erDeg;
   int pos = 0;
 
-  _SimpleParser(this.input, {required this.isDegree});
+  _MatematikParser(this.input, {required this.erDeg});
 
   double parse() {
-    final v = _parseExpression();
-    return v;
-  }
-
-  double _parseExpression() {
-    var v = _parseTerm();
-    while (pos < input.length) {
-      final c = input[pos];
-      if (c == '+') {
-        pos++;
-        v += _parseTerm();
-      } else if (c == '-') {
-        pos++;
-        v -= _parseTerm();
-      } else {
-        break;
-      }
-    }
-    return v;
-  }
-
-  double _parseTerm() {
-    var v = _parsePower();
-    while (pos < input.length) {
-      final c = input[pos];
-      if (c == '*') {
-        pos++;
-        v *= _parsePower();
-      } else if (c == '/') {
-        pos++;
-        v /= _parsePower();
-      } else if (c == '%') {
-        pos++;
-        v = v / 100.0;
-      } else {
-        break;
-      }
-    }
-    return v;
-  }
-
-  double _parsePower() {
-    var v = _parsePostfix();
-    if (pos < input.length && input[pos] == '^') {
-      pos++;
-      v = math.pow(v, _parsePower()).toDouble();
-    }
-    return v;
-  }
-
-  double _parsePostfix() {
-    var v = _parseUnary();
-    while (pos < input.length && input[pos] == '!') {
-      pos++;
-      v = _factorial(v);
-    }
-    return v;
-  }
-
-  double _factorial(double n) {
-    if (n < 0 || n != n.roundToDouble() || n > 170) return double.nan;
-    double res = 1;
-    for (int i = 2; i <= n.toInt(); i++) {
-      res *= i;
+    final res = _parseAddSub();
+    if (pos < input.length) {
+      throw const FormatException('Uventet tegn');
     }
     return res;
   }
 
-  double _parseUnary() {
-    if (pos < input.length && input[pos] == '-') {
-      pos++;
-      return -_parseUnary();
+  double _parseAddSub() {
+    double left = _parseMulDiv();
+    while (pos < input.length) {
+      final ch = input[pos];
+      if (ch == '+') {
+        pos++;
+        left += _parseMulDiv();
+      } else if (ch == '-' || ch == '−') {
+        pos++;
+        left -= _parseMulDiv();
+      } else {
+        break;
+      }
     }
-    return _parsePrimary();
+    return left;
+  }
+
+  double _parseMulDiv() {
+    double left = _parsePower();
+    while (pos < input.length) {
+      final ch = input[pos];
+      if (ch == '×' || ch == '*') {
+        pos++;
+        left *= _parsePower();
+      } else if (ch == '÷' || ch == '/') {
+        pos++;
+        final right = _parsePower();
+        if (right == 0) throw const FormatException('Division med 0');
+        left /= right;
+      } else if (_starterImplicitGange()) {
+        left *= _parsePower();
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  bool _starterImplicitGange() {
+    if (pos >= input.length) return false;
+    final ch = input[pos];
+    return ch == '(' ||
+        ch == 'π' ||
+        ch == 'e' ||
+        ch == '√' ||
+        RegExp(r'[a-z]').hasMatch(ch);
+  }
+
+  double _parsePower() {
+    double base = _parseUnary();
+    if (pos < input.length && input[pos] == '^') {
+      pos++;
+      final exponent = _parsePower();
+      base = math.pow(base, exponent).toDouble();
+    }
+    return base;
+  }
+
+  double _parseUnary() {
+    if (pos < input.length) {
+      final ch = input[pos];
+      if (ch == '+') {
+        pos++;
+        return _parseUnary();
+      }
+      if (ch == '-' || ch == '−') {
+        pos++;
+        return -_parseUnary();
+      }
+      if (ch == '√') {
+        pos++;
+        final val = _parseUnary();
+        if (val < 0) throw const FormatException('Negativ kvadratrod');
+        return math.sqrt(val);
+      }
+    }
+    return _parsePostfix();
+  }
+
+  double _parsePostfix() {
+    double val = _parsePrimary();
+    while (pos < input.length) {
+      final ch = input[pos];
+      if (ch == '!') {
+        pos++;
+        val = _fakultet(val);
+      } else if (ch == '%') {
+        pos++;
+        val = val / 100.0;
+      } else {
+        break;
+      }
+    }
+    return val;
+  }
+
+  double _fakultet(double n) {
+    if (n < 0 || n != n.roundToDouble() || n > 170) {
+      throw const FormatException('Ugyldig fakultet');
+    }
+    double r = 1;
+    for (int i = 2; i <= n.toInt(); i++) {
+      r *= i;
+    }
+    return r;
   }
 
   double _parsePrimary() {
-    if (pos >= input.length) return 0;
+    if (pos >= input.length) throw const FormatException('Ufuldstændigt udtryk');
 
     if (input[pos] == '(') {
       pos++;
-      final v = _parseExpression();
-      if (pos < input.length && input[pos] == ')') pos++;
-      return v;
-    }
-
-    for (final fn in [
-      'asin',
-      'acos',
-      'atan',
-      'sin',
-      'cos',
-      'tan',
-      'ln',
-      'log',
-      '√',
-    ]) {
-      if (input.startsWith(fn, pos)) {
-        pos += fn.length;
-        final arg = _parsePrimary();
-        final rad = isDegree ? arg * math.pi / 180.0 : arg;
-        switch (fn) {
-          case 'sin':
-            return math.sin(rad);
-          case 'cos':
-            return math.cos(rad);
-          case 'tan':
-            return math.tan(rad);
-          case 'asin':
-            final a = math.asin(arg);
-            return isDegree ? a * 180.0 / math.pi : a;
-          case 'acos':
-            final b = math.acos(arg);
-            return isDegree ? b * 180.0 / math.pi : b;
-          case 'atan':
-            final c = math.atan(arg);
-            return isDegree ? c * 180.0 / math.pi : c;
-          case 'ln':
-            return math.log(arg);
-          case 'log':
-            return math.log(arg) / math.ln10;
-          case '√':
-            return math.sqrt(arg);
-        }
+      final val = _parseAddSub();
+      if (pos >= input.length || input[pos] != ')') {
+        throw const FormatException('Manglende slutparentes');
       }
+      pos++;
+      return val;
     }
 
-    final start = pos;
-    while (pos < input.length &&
-        (RegExp(r'[0-9.]').hasMatch(input[pos]))) {
+    if (input[pos] == 'π') {
       pos++;
+      return math.pi;
     }
-    if (pos > start) {
-      return double.parse(input.substring(start, pos));
+
+    if (input[pos] == 'e' &&
+        (pos + 1 >= input.length || !RegExp(r'[a-z]').hasMatch(input[pos + 1]))) {
+      pos++;
+      return math.e;
     }
-    pos++;
-    return 0;
+
+    final fnMatch = RegExp(r'^(asin|acos|atan|sin|cos|tan|ln|log)')
+        .firstMatch(input.substring(pos));
+    if (fnMatch != null) {
+      final fn = fnMatch.group(1)!;
+      pos += fn.length;
+      final arg = _parseUnary();
+      return _kaldFunktion(fn, arg);
+    }
+
+    final numMatch =
+        RegExp(r'^[0-9]+(\.[0-9]+)?').firstMatch(input.substring(pos));
+    if (numMatch != null) {
+      final numStr = numMatch.group(0)!;
+      pos += numStr.length;
+      return double.parse(numStr);
+    }
+
+    throw const FormatException('Ukendt udtryk');
+  }
+
+  double _kaldFunktion(String fn, double x) {
+    final rad = erDeg ? (x * math.pi / 180.0) : x;
+    switch (fn) {
+      case 'sin':
+        return math.sin(rad);
+      case 'cos':
+        return math.cos(rad);
+      case 'tan':
+        return math.tan(rad);
+      case 'asin':
+        final r = math.asin(x);
+        return erDeg ? (r * 180.0 / math.pi) : r;
+      case 'acos':
+        final r = math.acos(x);
+        return erDeg ? (r * 180.0 / math.pi) : r;
+      case 'atan':
+        final r = math.atan(x);
+        return erDeg ? (r * 180.0 / math.pi) : r;
+      case 'ln':
+        if (x <= 0) throw const FormatException('ln <= 0');
+        return math.log(x);
+      case 'log':
+        if (x <= 0) throw const FormatException('log <= 0');
+        return math.log(x) / math.ln10;
+      default:
+        throw const FormatException('Ukendt funktion');
+    }
   }
 }
