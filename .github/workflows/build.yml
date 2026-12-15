@@ -1,0 +1,75 @@
+name: Build Web and APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source (main)
+        uses: actions/checkout@v4
+
+      - name: Setup Java (Temurin 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Compute build tag (yymmddx)
+        id: build_tag
+        run: |
+          ymd=$(date -u +%y%m%d)
+          git fetch origin gh-pages --depth=1 || true
+          tag="${ymd}a"
+          if git rev-parse --verify origin/gh-pages >/dev/null 2>&1; then
+            for ch in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
+              cand="${ymd}${ch}"
+              if ! git grep -q "$cand" origin/gh-pages -- main.dart.js 2>/dev/null; then
+                tag="$cand"
+                break
+              fi
+            done
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Build Flutter Web
+        run: |
+          flutter build web --release --base-href "/TestWebApk/" \
+            --dart-define=SUPABASE_URL="${{ secrets.SUPABASE_URL }}" \
+            --dart-define=SUPABASE_ANON_KEY="${{ secrets.SUPABASE_ANON_KEY }}" \
+            --dart-define=BUILD_TAG="${{ steps.build_tag.outputs.tag }}"
+
+      - name: Deploy Web to gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: build/web
+
+      - name: Build Android APK
+        run: |
+          flutter build apk --release \
+            --dart-define=SUPABASE_URL="${{ secrets.SUPABASE_URL }}" \
+            --dart-define=SUPABASE_ANON_KEY="${{ secrets.SUPABASE_ANON_KEY }}" \
+            --dart-define=BUILD_TAG="${{ steps.build_tag.outputs.tag }}"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TestWebApk-${{ steps.build_tag.outputs.tag }}-apk
+          path: build/app/outputs/flutter-apk/app-release.apk

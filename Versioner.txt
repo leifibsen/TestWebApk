@@ -1,0 +1,5 @@
+2026-12-14 06:05 - v0.1.0 (0.1.0+1): Foerste version af TestWebApk lommeregner med Supabase.
+2026-12-14 09:52 - v0.2.0 (0.2.0+2): Opdateret versionsnummer og tilfoejet Om-knap i lommeregner.
+2026-12-14 10:50 - v0.2.0 (build 261214a): Tilfoejet builddato i formatet yymmddx (a..z) og hjaelpescript til naeste bogstav.
+2026-12-15 04:39 - v0.3.0 (build 261215a): Redesignet til videnskabelig lommeregner (Google Calculator-layout) samt fast portraetformat (9:19) paa Web som paa Android APK.
+2026-12-15 05:08 - v0.3.0 (build 261215a): Cloud-klar struktur (main + gh-pages), automatisk git pull/sync og fjernelse af 2_byg_alt_og_upload_git.bat.

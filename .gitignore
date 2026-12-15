@@ -1,0 +1,25 @@
+# Flutter / Dart
+.dart_tool/
+.packages
+.flutter-plugins
+.flutter-plugins-dependencies
+build/
+**/build/
+*.iml
+*.ipr
+*.iws
+
+# Lokale hemmeligheder og byggeoutput
+Keys/
+Byg/
+Backup/
+Arkiv/
+*.apk
+*.aab
+*.zip
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
